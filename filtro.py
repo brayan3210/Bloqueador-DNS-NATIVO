@@ -157,24 +157,143 @@ def registrar_bloqueo(dominio, motivo):
         pass
 
 
-def reenviar_upstream(data, upstreams, puerto, timeout=3, intentos=2):
-    """Reenvia la consulta probando varios DNS upstream con reintentos.
-    upstreams: lista de IPs (se prueban en orden). Asi no se pierde ninguna
-    consulta por un timeout puntual."""
-    ultimo_error = None
-    for ip in upstreams:
-        for _ in range(intentos):
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(timeout)
+# DNS de respaldo que se suman a upstream/upstream2 si config.json no define
+# "upstreams_extra". Solo resuelven lo YA PERMITIDO: la decision de bloquear
+# se toma antes de reenviar, asi que no cambian nada del filtrado.
+UPSTREAMS_RESPALDO = ["8.8.8.8", "8.8.4.4"]
+
+# rcode que no sirven como respuesta definitiva (SERVFAIL, REFUSED): se guardan
+# solo por si ningun otro upstream contesta algo mejor.
+_RCODES_MALOS = (2, 5)
+
+
+def reenviar_upstream(data, upstreams, puerto, timeout_total=2.5, reenvio_cada=0.8):
+    """Pregunta a TODOS los upstream a la vez y devuelve la primera respuesta util.
+
+    Antes se probaban en orden con 3 s x 2 intentos por servidor: si 1.1.1.1
+    perdia paquetes, una consulta podia tardar hasta 12 s. Windows no espera
+    tanto, su prueba de internet (NCSI) fallaba y la "recuperacion automatica"
+    de WLAN reiniciaba el adaptador Wi-Fi (se desaparecia ~10-20 s).
+    Ahora: envio en paralelo, reenvio cada `reenvio_cada` s y limite total
+    `timeout_total` s (por debajo de lo que espera el cliente DNS de Windows)."""
+    if len(data) < 12:
+        raise ValueError("consulta DNS invalida")
+    qid = data[:2]
+    validos = set(upstreams)
+    destinos = [(ip, puerto) for ip in upstreams]
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        inicio = time.monotonic()
+        limite = inicio + timeout_total
+        proximo_envio = inicio
+        respuesta_mala = None
+        while True:
+            ahora = time.monotonic()
+            if ahora >= limite:
+                break
+            if ahora >= proximo_envio:
+                for d in destinos:
+                    try:
+                        s.sendto(data, d)
+                    except OSError:
+                        pass
+                proximo_envio = ahora + reenvio_cada
+            s.settimeout(max(0.01, min(proximo_envio, limite) - ahora))
             try:
-                s.sendto(data, (ip, puerto))
-                respuesta, _ = s.recvfrom(4096)
-                return respuesta
-            except Exception as e:
-                ultimo_error = e
-            finally:
-                s.close()
-    raise (ultimo_error or TimeoutError("upstream sin respuesta"))
+                resp, origen = s.recvfrom(4096)
+            except OSError:
+                # timeout de espera, o WSAECONNRESET por ICMP de un upstream
+                continue
+            if origen[0] not in validos or len(resp) < 12 or resp[:2] != qid:
+                continue
+            if (resp[3] & 0x0F) in _RCODES_MALOS:
+                respuesta_mala = respuesta_mala or resp
+                continue
+            return resp
+        if respuesta_mala is not None:
+            return respuesta_mala
+        raise TimeoutError("upstream sin respuesta")
+    finally:
+        s.close()
+
+
+class CacheDNS:
+    """Cache de respuestas de dominios PERMITIDOS (los bloqueados nunca llegan aqui).
+
+    - Respeta el TTL (acotado entre ttl_min y ttl_max).
+    - Si internet falla un momento, devuelve la ultima respuesta conocida
+      ("serve-stale", RFC 8767) con TTL corto, en vez de dejar al PC sin DNS.
+      Eso evita que Windows crea que no hay internet y reinicie el Wi-Fi."""
+
+    def __init__(self, max_entradas=5000, ttl_min=5, ttl_max=300,
+                 ttl_negativo=30, max_rancio=3600, ttl_rancio=30):
+        self.max_entradas = max_entradas
+        self.ttl_min = ttl_min
+        self.ttl_max = ttl_max
+        self.ttl_negativo = ttl_negativo
+        self.max_rancio = max_rancio
+        self.ttl_rancio = ttl_rancio
+        self.datos = {}
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def clave(request):
+        q = request.q
+        return (str(q.qname).lower().rstrip("."), q.qtype, q.qclass)
+
+    def guardar(self, clave, respuesta):
+        try:
+            parsed = DNSRecord.parse(respuesta)
+        except Exception:
+            return
+        if parsed.header.tc:
+            return
+        rcode = parsed.header.rcode
+        if rcode == RCODE.NOERROR and parsed.rr:
+            ttl = min(rr.ttl for rr in parsed.rr)
+            ttl = max(self.ttl_min, min(self.ttl_max, ttl))
+        elif rcode in (RCODE.NOERROR, RCODE.NXDOMAIN):
+            ttl = self.ttl_negativo
+        else:
+            return
+        ahora = time.monotonic()
+        with self.lock:
+            if len(self.datos) >= self.max_entradas:
+                self._purgar(ahora)
+            self.datos[clave] = (respuesta, ahora, ahora + ttl)
+
+    def _purgar(self, ahora):
+        viejas = [k for k, (_, _, exp) in self.datos.items()
+                  if ahora - exp > self.max_rancio]
+        for k in viejas:
+            del self.datos[k]
+        if len(self.datos) >= self.max_entradas:
+            por_edad = sorted(self.datos.items(), key=lambda kv: kv[1][1])
+            for k, _ in por_edad[: len(por_edad) // 2]:
+                del self.datos[k]
+
+    def buscar(self, clave, request_id, permitir_rancio=False):
+        ahora = time.monotonic()
+        with self.lock:
+            entrada = self.datos.get(clave)
+        if entrada is None:
+            return None
+        respuesta, _, expira = entrada
+        restante = expira - ahora
+        if restante > 0:
+            ttl_salida = max(1, int(restante))
+        elif permitir_rancio and -restante <= self.max_rancio:
+            ttl_salida = self.ttl_rancio
+        else:
+            return None
+        try:
+            parsed = DNSRecord.parse(respuesta)
+            parsed.header.id = request_id
+            for rr in parsed.rr + parsed.auth:
+                rr.ttl = min(rr.ttl, ttl_salida)
+            return parsed.pack()
+        except Exception:
+            return None
 
 
 def construir_respuesta_bloqueo(request, block_ip):
@@ -194,7 +313,11 @@ def hacer_handler(filtro):
     upstreams = [cfg["upstream"]]
     if cfg.get("upstream2"):
         upstreams.append(cfg["upstream2"])
+    for ip in cfg.get("upstreams_extra", UPSTREAMS_RESPALDO):
+        if ip and ip not in upstreams:
+            upstreams.append(ip)
     upstream_port = cfg.get("upstream_port", 53)
+    cache = CacheDNS()
     block_ip = cfg.get("block_response", "0.0.0.0")
     log_blocked = cfg.get("log_blocked", True)
 
@@ -215,15 +338,27 @@ def hacer_handler(filtro):
                             self.client_address)
                 return
 
-            # Permitido: reenviar al DNS de internet
-            try:
-                respuesta = reenviar_upstream(data, upstreams, upstream_port)
-            except Exception:
-                # si el upstream falla, devolvemos SERVFAIL vacio
-                reply = request.reply()
-                reply.header.rcode = RCODE.SERVFAIL
-                sock.sendto(reply.pack(), self.client_address)
-                return
+            # Permitido: primero la cache, si no, el DNS de internet
+            clave = CacheDNS.clave(request)
+            respuesta = cache.buscar(clave, request.header.id)
+            if respuesta is None:
+                try:
+                    respuesta = reenviar_upstream(data, upstreams, upstream_port)
+                except Exception:
+                    respuesta = None
+                if respuesta is not None and (respuesta[3] & 0x0F) not in _RCODES_MALOS:
+                    cache.guardar(clave, respuesta)
+                else:
+                    # internet fallo: ultima respuesta conocida, si la hay
+                    rancia = cache.buscar(clave, request.header.id, permitir_rancio=True)
+                    if rancia is not None:
+                        respuesta = rancia
+                if respuesta is None:
+                    # sin upstream ni cache: SERVFAIL vacio
+                    reply = request.reply()
+                    reply.header.rcode = RCODE.SERVFAIL
+                    sock.sendto(reply.pack(), self.client_address)
+                    return
 
             # Bloqueo por IP de respuesta (si configuraste IPs)
             if filtro.ips:
