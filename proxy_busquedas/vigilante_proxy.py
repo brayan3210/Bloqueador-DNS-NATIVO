@@ -65,13 +65,68 @@ def leer_puerto():
     return 8080
 
 
-def escuchando(port):
-    """True si algo acepta conexiones TCP en HOST:port (proxy realmente vivo)."""
+# Peticion de prueba: pedirle al proxy una pagina en un puerto cerrado de esta
+# misma maquina. mitmproxy contesta al instante "502" con la cabecera
+# "Server: mitmproxy"; cualquier otro programa (p. ej. un Apache que ocupe el
+# puerto) contesta otra cosa. Asi no basta con que "algo" escuche en el puerto.
+SONDA = (b"GET http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\n"
+         b"Connection: close\r\n\r\n")
+
+
+def estado_puerto(port):
+    """'proxy' si responde NUESTRO mitmproxy, 'otro' si responde otro programa
+    (o un mitmproxy colgado que acepta pero no contesta), 'nada' si nadie escucha."""
     try:
-        with socket.create_connection((HOST, port), timeout=1.5):
-            return True
+        s = socket.create_connection((HOST, port), timeout=1.5)
     except OSError:
-        return False
+        return "nada"
+    data = b""
+    try:
+        # mitmproxy tarda ~2 s en contestar (Windows demora en rechazar el
+        # puerto cerrado de la sonda): margen amplio para no confundirlo con colgado.
+        s.settimeout(6)
+        s.sendall(SONDA)
+        while b"\r\n\r\n" not in data and len(data) < 8192:
+            trozo = s.recv(4096)
+            if not trozo:
+                break
+            data += trozo
+    except OSError:
+        pass
+    finally:
+        s.close()
+    cabeceras = data.split(b"\r\n\r\n")[0].lower()
+    return "proxy" if b"\r\nserver: mitmproxy" in cabeceras else "otro"
+
+
+def escuchando(port):
+    """True solo si quien responde en el puerto es NUESTRO proxy (con un
+    reintento para no reiniciar por un tropiezo puntual)."""
+    for intento in range(2):
+        if estado_puerto(port) == "proxy":
+            return True
+        if intento == 0:
+            time.sleep(1)
+    return False
+
+
+def quien_ocupa(port):
+    """Texto con el PID y el programa que escucha en el puerto (para el log)."""
+    try:
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True,
+                             text=True, timeout=15).stdout
+        for linea in out.splitlines():
+            partes = linea.split()
+            if (len(partes) >= 5 and partes[0] == "TCP"
+                    and partes[1].endswith(f":{port}") and partes[3] == "LISTENING"):
+                pid = partes[4]
+                tl = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                                    capture_output=True, text=True, timeout=15).stdout.strip()
+                nombre = tl.split(",")[0].strip('"') if tl.startswith('"') else "?"
+                return f"PID {pid} ({nombre})"
+    except Exception as e:
+        return f"desconocido ({e})"
+    return "nadie"
 
 
 def matar_mitmdump():
@@ -128,6 +183,10 @@ def main():
     proc = None
     fails = 0
     proxy_liberado = False   # True si NOSOTROS desactivamos el proxy (fail-open)
+    # Al arrancar se reactiva el proxy del sistema en cuanto el proxy este sano:
+    # si un fail-open anterior lo dejo apagado (ProxyEnable=0) y luego el PC se
+    # reinicio, antes se quedaba apagado para siempre.
+    primera_vez = True
 
     while True:
         if os.path.exists(SENAL_PARAR):
@@ -144,14 +203,22 @@ def main():
             if fails or proxy_liberado:
                 log("Proxy sano de nuevo.")
             fails = 0
-            if proxy_liberado:
-                set_proxy_usuario(True)
+            if proxy_liberado or primera_vez:
+                n = set_proxy_usuario(True)
+                if proxy_liberado:
+                    log("Proxy del sistema RE-ACTIVADO (internet + filtro de busquedas).")
+                else:
+                    log(f"Proxy sano al arrancar: proxy del sistema activo en {n} usuario(s).")
                 proxy_liberado = False
-                log("Proxy del sistema RE-ACTIVADO (internet + filtro de busquedas).")
+                primera_vez = False
             time.sleep(5)
             continue
 
-        # No escucha: mitmdump muerto o COLGADO -> forzar reinicio limpio.
+        # No responde NUESTRO proxy: mitmdump muerto, COLGADO, u OTRO programa
+        # ocupando el puerto -> forzar reinicio limpio.
+        if estado_puerto(port) == "otro":
+            log(f"El puerto {port} lo ocupa otro programa o un mitmdump colgado: "
+                f"{quien_ocupa(port)}.")
         log("Proxy NO responde. Reiniciando mitmdump...")
         matar_mitmdump()
         if proc and proc.poll() is None:
@@ -162,7 +229,7 @@ def main():
         bound = False
         for _ in range(ESPERA_BIND_S):
             time.sleep(1)
-            if escuchando(port):
+            if estado_puerto(port) == "proxy":
                 bound = True
                 break
 
